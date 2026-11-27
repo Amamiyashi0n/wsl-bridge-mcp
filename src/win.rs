@@ -1,92 +1,25 @@
 use std::env;
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+pub const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+pub const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+pub const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+pub const REALTIME_PRIORITY_CLASS: u32 = 0x0000_0100;
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const PROCESS_TERMINATE: u32 = 0x0001;
 const STILL_ACTIVE: u32 = 259;
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn CloseHandle(h_object: *mut c_void) -> i32;
-    fn SetConsoleCtrlHandler(
-        handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
-        add: i32,
-    ) -> i32;
-    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
-    fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
-    fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
-}
-
-static CTRL_TRIGGERED: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
-    CTRL_TRIGGERED.store(true, Ordering::SeqCst);
-    1
-}
-
-pub fn install_ctrl_handler() {
-    unsafe {
-        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
-    }
-}
-
-pub fn ctrl_triggered() -> bool {
-    CTRL_TRIGGERED.load(Ordering::SeqCst)
-}
-
-pub fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(h, &mut code);
-        CloseHandle(h);
-        ok != 0 && code == STILL_ACTIVE
-    }
-}
-
-pub fn kill_pid(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h.is_null() {
-            return false;
-        }
-        let ok = TerminateProcess(h, 1);
-        CloseHandle(h);
-        ok != 0
-    }
-}
-
-pub fn local_data_dir() -> PathBuf {
-    if let Ok(local) = env::var("LOCALAPPDATA") {
-        if !local.is_empty() {
-            return PathBuf::from(local).join("wsl-bridge");
-        }
-    }
-    if let Ok(profile) = env::var("USERPROFILE") {
-        if !profile.is_empty() {
-            return PathBuf::from(profile)
-                .join("AppData")
-                .join("Local")
-                .join("wsl-bridge");
-        }
-    }
-    env::temp_dir().join("wsl-bridge")
-}
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const ERROR_ALREADY_EXISTS: i32 = 183;
 
 #[repr(C)]
 struct StartupInfoW {
@@ -120,6 +53,19 @@ struct ProcessInformation {
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+    fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
+    fn GetPriorityClass(h_process: *mut c_void) -> u32;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn CreateMutexW(lp_mutex_attributes: *mut c_void, b_initial_owner: i32, lp_name: *const u16) -> *mut c_void;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn SetConsoleCtrlHandler(
+        handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+        add: i32,
+    ) -> i32;
+    fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+    fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+    fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
     fn CreateProcessW(
         lp_application_name: *const u16,
         lp_command_line: *mut u16,
@@ -132,6 +78,133 @@ extern "system" {
         lp_startup_info: *const StartupInfoW,
         lp_process_information: *mut ProcessInformation,
     ) -> i32;
+}
+
+static CTRL_TRIGGERED: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+    CTRL_TRIGGERED.store(true, Ordering::SeqCst);
+    1
+}
+
+pub fn install_ctrl_handler() {
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    }
+}
+
+pub fn ctrl_triggered() -> bool {
+    CTRL_TRIGGERED.load(Ordering::SeqCst)
+}
+
+pub fn set_current_high_priority() -> bool {
+    unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) != 0 }
+}
+
+pub fn priority_class_name(cls: u32) -> &'static str {
+    match cls {
+        REALTIME_PRIORITY_CLASS => "REALTIME",
+        HIGH_PRIORITY_CLASS => "HIGH",
+        ABOVE_NORMAL_PRIORITY_CLASS => "ABOVE_NORMAL",
+        NORMAL_PRIORITY_CLASS => "NORMAL",
+        BELOW_NORMAL_PRIORITY_CLASS => "BELOW_NORMAL",
+        IDLE_PRIORITY_CLASS => "IDLE",
+        _ => "UNKNOWN",
+    }
+}
+
+pub fn process_priority_name(pid: u32) -> Option<&'static str> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let cls = GetPriorityClass(h);
+        CloseHandle(h);
+        if cls == 0 {
+            None
+        } else {
+            Some(priority_class_name(cls))
+        }
+    }
+}
+
+/// Instant event-driven wait on a Child process handle (0ms exit wakeup, zero busy polling).
+/// Returns true if the process has exited, false on timeout slice.
+pub fn wait_child_ms(child: &Child, timeout_ms: u32) -> bool {
+    unsafe { WaitForSingleObject(child.as_raw_handle() as *mut c_void, timeout_ms) == WAIT_OBJECT_0 }
+}
+
+pub struct NamedMutex {
+    handle: *mut c_void,
+}
+
+impl NamedMutex {
+    pub fn try_acquire(name: &str) -> Result<Option<Self>, String> {
+        let wide: Vec<u16> = OsStr::new(name)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null_mut(), 1, wide.as_ptr());
+            if h.is_null() {
+                return Err(format!(
+                    "CreateMutexW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ALREADY_EXISTS) {
+                CloseHandle(h);
+                return Ok(None);
+            }
+            Ok(Some(Self { handle: h }))
+        }
+    }
+}
+
+impl Drop for NamedMutex {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                CloseHandle(self.handle);
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+pub fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
+pub fn kill_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(h, 1);
+        CloseHandle(h);
+        ok != 0
+    }
 }
 
 fn quote_win_arg(arg: &str) -> String {
@@ -164,17 +237,24 @@ fn quote_win_arg(arg: &str) -> String {
     out
 }
 
-pub fn spawn_detached_no_inherit(exe: &str, args: &[&str]) -> Result<u32, String> {
+pub fn spawn_detached_no_inherit(exe: &str, args: &[&str], high_priority: bool) -> Result<u32, String> {
     let mut cmdline = quote_win_arg(exe);
     for a in args {
         cmdline.push(' ');
         cmdline.push_str(&quote_win_arg(a));
     }
-    let exe_w: Vec<u16> = OsStr::new(exe).encode_wide().chain(std::iter::once(0)).collect();
+    let exe_w: Vec<u16> = OsStr::new(exe)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let mut cmd_w: Vec<u16> = OsStr::new(&cmdline)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    let mut flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    if high_priority {
+        flags |= HIGH_PRIORITY_CLASS;
+    }
     unsafe {
         let mut si: StartupInfoW = std::mem::zeroed();
         si.cb = std::mem::size_of::<StartupInfoW>() as u32;
@@ -184,8 +264,8 @@ pub fn spawn_detached_no_inherit(exe: &str, args: &[&str]) -> Result<u32, String
             cmd_w.as_mut_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            0, // bInheritHandles = FALSE: never leak caller stdio pipes!
-            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            0, // bInheritHandles = FALSE: never leak caller stdio pipes
+            flags,
             std::ptr::null_mut(),
             std::ptr::null(),
             &si,
@@ -202,4 +282,21 @@ pub fn spawn_detached_no_inherit(exe: &str, args: &[&str]) -> Result<u32, String
         CloseHandle(pi.h_process);
         Ok(pid)
     }
+}
+
+pub fn local_data_dir() -> PathBuf {
+    if let Ok(local) = env::var("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return PathBuf::from(local).join("wsl-bridge");
+        }
+    }
+    if let Ok(profile) = env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("wsl-bridge");
+        }
+    }
+    env::temp_dir().join("wsl-bridge")
 }

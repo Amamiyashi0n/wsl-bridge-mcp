@@ -1,5 +1,5 @@
 use crate::pathconv::resolve_cwd_for_wsl;
-use crate::win::{ctrl_triggered, install_ctrl_handler, CREATE_NO_WINDOW};
+use crate::win::{ctrl_triggered, install_ctrl_handler, wait_child_ms, CREATE_NO_WINDOW};
 use crate::wsl::{build_wslenv, kill_linux_pgid, push_utf8_safe_exec, Config, WSL_EXE};
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -28,8 +28,8 @@ pub fn run_mcp_proxy(
     if let Some(c) = resolve_cwd_for_wsl(cwd) {
         cmd.args(["--cd", &c]);
     }
-    let wrapper = r#"pf="$1"; shift; /usr/bin/setsid -w /bin/sh -c 'echo $$ > "$1"; shift; exec "$@"' _ "$pf" "$@"; rc=$?; rm -f "$pf"; exit $rc"#;
-    cmd.args(["--exec", "/bin/sh", "-c", wrapper, "_", &pgid_file]);
+    let wrapper = r#"pf="$1"; shift; echo $$ > "$pf"; "$@"; rc=$?; rm -f "$pf"; exit $rc"#;
+    cmd.args(["--exec", "/usr/bin/setsid", "-w", "/bin/sh", "-c", wrapper, "_", &pgid_file]);
     push_utf8_safe_exec(&mut cmd, program, args);
 
     let extra_keys: Vec<String> = env_pairs.iter().map(|(k, _)| k.clone()).collect();
@@ -72,7 +72,7 @@ pub fn run_mcp_proxy(
 
     let _t_in = thread::spawn(move || {
         let mut host_in = io::stdin().lock();
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; 16384];
         loop {
             match host_in.read(&mut buf) {
                 Ok(0) => break,
@@ -91,7 +91,7 @@ pub fn run_mcp_proxy(
 
     let t_out = thread::spawn(move || {
         let mut host_out = io::stdout().lock();
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; 16384];
         loop {
             match child_stdout.read(&mut buf) {
                 Ok(0) => break,
@@ -108,7 +108,7 @@ pub fn run_mcp_proxy(
 
     let t_err = thread::spawn(move || {
         let mut host_err = io::stderr().lock();
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; 16384];
         loop {
             match child_stderr.read(&mut buf) {
                 Ok(0) => break,
@@ -125,27 +125,23 @@ pub fn run_mcp_proxy(
 
     let mut eof_since: Option<Instant> = None;
     let code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(0),
-            Ok(None) => {
-                if ctrl_triggered() {
-                    kill_linux_pgid(cfg, &pgid_file);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 130;
-                }
-                if stdin_eof.load(Ordering::SeqCst) {
-                    let since = *eof_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_millis(1500) {
-                        kill_linux_pgid(cfg, &pgid_file);
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break 0;
-                    }
-                }
-                thread::sleep(Duration::from_millis(15));
+        if wait_child_ms(&child, 25) {
+            break child.wait().map(|s| s.code().unwrap_or(0)).unwrap_or(0);
+        }
+        if ctrl_triggered() {
+            kill_linux_pgid(cfg, &pgid_file);
+            let _ = child.kill();
+            let _ = child.wait();
+            break 130;
+        }
+        if stdin_eof.load(Ordering::SeqCst) {
+            let since = *eof_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(1500) {
+                kill_linux_pgid(cfg, &pgid_file);
+                let _ = child.kill();
+                let _ = child.wait();
+                break 0;
             }
-            Err(_) => break 1,
         }
     };
 

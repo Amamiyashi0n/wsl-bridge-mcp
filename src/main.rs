@@ -10,8 +10,8 @@ use crate::mcp::run_mcp_server;
 use crate::mcp_proxy::run_mcp_proxy;
 use crate::pathconv::{linux_to_win, win_to_linux};
 use crate::wsl::{
-    keepalive_start, keepalive_status, keepalive_stop, query_status, run_exec_passthrough,
-    run_shell_passthrough, Config,
+    daemon_status, keepalive_start, keepalive_status, keepalive_stop, query_status, run_daemon,
+    run_exec_passthrough, run_shell_passthrough, Config,
 };
 use std::env;
 use std::path::Path;
@@ -19,7 +19,7 @@ use std::process;
 
 fn print_usage() {
     eprintln!(
-        "wsl-bridge {} - Direct pass-through bridge & MCP server for Debian WSL1\n\
+        "wsl-bridge {} - Direct pass-through bridge, boot daemon & MCP server for Debian WSL1\n\
 \n\
 Usage:\n\
   bash.exe [bash-args...]                          Drop-in POSIX bash pass-through\n\
@@ -28,6 +28,7 @@ Usage:\n\
   wsl-bridge exec [options] -- <cmd> [args...]     Direct binary pass-through\n\
   wsl-bridge path --to-linux|--to-win|--mixed <p>  Convert Windows <-> WSL path\n\
   wsl-bridge status [--distro D] [--user U]        UTF-8 JSON health status\n\
+  wsl-bridge daemon [--distro D] [--user U]        High-priority boot-time WSL1 supervisor\n\
   wsl-bridge keepalive [start|stop|status]         Manage lightweight WSL1 keepalive\n\
   wsl-bridge mcp [--distro D] [--user U]           Run built-in stdio MCP server\n\
   wsl-bridge mcp-proxy [options] -- <cmd> [args]   Proxy a Linux MCP server over stdio\n\
@@ -226,6 +227,32 @@ fn main() {
                 2
             }
         },
+        "daemon" => {
+            if rest.first().map(|s| s.as_str()) == Some("status") {
+                let (running, pid, prio) = daemon_status();
+                println!(
+                    "{}",
+                    Value::obj(vec![
+                        ("running", Value::Bool(running)),
+                        ("pid", pid.map(|p| Value::Int(p as i64)).unwrap_or(Value::Null)),
+                        (
+                            "priority",
+                            prio.map(|s| Value::Str(s.to_string())).unwrap_or(Value::Null),
+                        ),
+                    ])
+                    .to_json_string()
+                );
+                0
+            } else {
+                match parse_cfg_only(cfg, rest) {
+                    Ok(c) => run_daemon(&c),
+                    Err(e) => {
+                        eprintln!("wsl-bridge daemon: {}", e);
+                        2
+                    }
+                }
+            }
+        }
         "keepalive" => {
             let action = rest.first().map(|s| s.as_str()).unwrap_or("status");
             match action {

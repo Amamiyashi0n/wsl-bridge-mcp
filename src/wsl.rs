@@ -2,17 +2,18 @@ use crate::json::{base64_encode, Value};
 use crate::pathconv::{is_windows_drive_path, resolve_cwd_for_wsl, win_to_linux};
 use crate::win::{
     ctrl_triggered, install_ctrl_handler, kill_pid, local_data_dir, process_alive,
-    spawn_detached_no_inherit, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    process_priority_name, set_current_high_priority, spawn_detached_no_inherit, wait_child_ms,
+    NamedMutex, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, HIGH_PRIORITY_CLASS,
 };
 use std::collections::BTreeSet;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +23,7 @@ const DEFAULT_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const PERL_B64_EXEC: &str = "use MIME::Base64; exec map { decode_base64($_) } @ARGV";
 
 static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+static BASE_WSLENV_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -70,12 +72,8 @@ pub fn push_utf8_safe_exec(cmd: &mut Command, program: &str, args: &[String]) {
 }
 
 fn is_transient_wsl_com_error(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> bool {
-    if exit_code == -1
+    exit_code == -1
         || (exit_code == 1 && stderr.is_empty() && stdout.len() >= 4 && stdout.contains(&0u8))
-    {
-        return true;
-    }
-    false
 }
 
 fn is_safe_passthrough_var(key: &str) -> bool {
@@ -155,29 +153,42 @@ fn is_safe_passthrough_var(key: &str) -> bool {
     PREFIXES.iter().any(|p| upper.starts_with(p))
 }
 
+fn cached_base_wslenv_entries() -> &'static [String] {
+    BASE_WSLENV_CACHE
+        .get_or_init(|| {
+            let mut keys: BTreeSet<String> = BTreeSet::new();
+            if let Ok(existing) = env::var("WSLENV") {
+                for part in existing.split(':') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        keys.insert(trimmed.to_string());
+                    }
+                }
+            }
+            for (k, _) in env::vars() {
+                if is_safe_passthrough_var(&k) {
+                    keys.insert(format!("{}/u", k));
+                }
+            }
+            if let Ok(custom) = env::var("WSL_BRIDGE_ENV_PASSTHROUGH") {
+                for part in custom.split(|c| c == ',' || c == ';' || c == ':') {
+                    let k = part.trim();
+                    if !k.is_empty() && env::var_os(k).is_some() {
+                        keys.insert(format!("{}/u", k));
+                    }
+                }
+            }
+            keys.into_iter().collect()
+        })
+        .as_slice()
+}
+
 pub fn build_wslenv(extra_keys: &[String]) -> String {
-    let mut keys: BTreeSet<String> = BTreeSet::new();
-    if let Ok(existing) = env::var("WSLENV") {
-        for part in existing.split(':') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                keys.insert(trimmed.to_string());
-            }
-        }
+    let base = cached_base_wslenv_entries();
+    if extra_keys.is_empty() {
+        return base.join(":");
     }
-    for (k, _) in env::vars() {
-        if is_safe_passthrough_var(&k) {
-            keys.insert(format!("{}/u", k));
-        }
-    }
-    if let Ok(custom) = env::var("WSL_BRIDGE_ENV_PASSTHROUGH") {
-        for part in custom.split(|c| c == ',' || c == ';' || c == ':') {
-            let k = part.trim();
-            if !k.is_empty() && env::var_os(k).is_some() {
-                keys.insert(format!("{}/u", k));
-            }
-        }
-    }
+    let mut keys: BTreeSet<String> = base.iter().cloned().collect();
     for k in extra_keys {
         if !k.is_empty() && k != "WSLENV" {
             keys.insert(format!("{}/u", k));
@@ -214,7 +225,7 @@ impl Drop for TempScriptGuard {
 }
 
 pub fn kill_linux_pgid(cfg: &Config, pgid_file: &str) {
-    let kill_script = r#"p=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$p" ]; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.25; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; fi"#;
+    let kill_script = r#"p=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$p" ]; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.2; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; fi"#;
     let _ = Command::new(WSL_EXE)
         .args([
             "-d",
@@ -239,7 +250,7 @@ pub fn kill_linux_pgid_direct(cfg: &Config, pgid: i64) -> Result<bool, String> {
     if pgid <= 1 {
         return Err("invalid pgid".to_string());
     }
-    let script = r#"p="$1"; if /bin/kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.3; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; echo KILLED; else echo NOT_FOUND; fi"#;
+    let script = r#"p="$1"; if /bin/kill -0 -"$p" 2>/dev/null || /bin/kill -0 "$p" 2>/dev/null; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.25; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; echo KILLED; else echo NOT_FOUND; fi"#;
     let out = Command::new(WSL_EXE)
         .args([
             "-d",
@@ -364,17 +375,13 @@ pub fn run_shell_passthrough(cfg: &Config, shell_path: &str, args: &[String]) ->
     };
 
     let code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(1),
-            Ok(None) => {
-                if ctrl_triggered() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 130;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break 1,
+        if wait_child_ms(&child, 25) {
+            break child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+        }
+        if ctrl_triggered() {
+            let _ = child.kill();
+            let _ = child.wait();
+            break 130;
         }
     };
     drop(staged_script);
@@ -437,17 +444,13 @@ pub fn run_exec_passthrough(
     };
 
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.code().unwrap_or(1),
-            Ok(None) => {
-                if ctrl_triggered() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return 130;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => return 1,
+        if wait_child_ms(&child, 25) {
+            return child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+        }
+        if ctrl_triggered() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return 130;
         }
     }
 }
@@ -478,7 +481,7 @@ pub struct CaptureResult {
 fn read_capped<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut truncated = false;
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 16384];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
@@ -514,8 +517,9 @@ fn run_captured_once(cfg: &Config, req: &CaptureRequest) -> Result<CaptureResult
         cmd.args(["--cd", &c]);
     }
 
-    let wrapper = r#"pf="$1"; shift; /usr/bin/setsid -w /bin/sh -c 'echo $$ > "$1"; shift; exec "$@"' _ "$pf" "$@"; rc=$?; rm -f "$pf"; exit $rc"#;
-    cmd.args(["--exec", "/bin/sh", "-c", wrapper, "_", &pgid_file]);
+    // Minimal-fork PGID supervisor: 1 setsid + 1 dash wrapper (saves an extra fork per call).
+    let wrapper = r#"pf="$1"; shift; echo $$ > "$pf"; "$@"; rc=$?; rm -f "$pf"; exit $rc"#;
+    cmd.args(["--exec", "/usr/bin/setsid", "-w", "/bin/sh", "-c", wrapper, "_", &pgid_file]);
 
     let extra_keys: Vec<String> = req.env.iter().map(|(k, _)| k.clone()).collect();
     let mut target_prog = req.program.clone();
@@ -577,31 +581,24 @@ fn run_captured_once(cfg: &Config, req: &CaptureRequest) -> Result<CaptureResult
     let mut timed_out = false;
     let mut cancelled = false;
     let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(1),
-            Ok(None) => {
-                if let Some(ref c) = req.cancel {
-                    if c.load(Ordering::SeqCst) {
-                        cancelled = true;
-                        kill_linux_pgid(cfg, &pgid_file);
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break 130;
-                    }
-                }
-                if start.elapsed() >= timeout {
-                    timed_out = true;
-                    kill_linux_pgid(cfg, &pgid_file);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break 124;
-                }
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
+        if wait_child_ms(&child, 25) {
+            break child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
+        }
+        if let Some(ref c) = req.cancel {
+            if c.load(Ordering::SeqCst) {
+                cancelled = true;
                 kill_linux_pgid(cfg, &pgid_file);
-                return Err(format!("wait failed: {}", e));
+                let _ = child.kill();
+                let _ = child.wait();
+                break 130;
             }
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            kill_linux_pgid(cfg, &pgid_file);
+            let _ = child.kill();
+            let _ = child.wait();
+            break 124;
         }
     };
 
@@ -627,7 +624,7 @@ pub fn run_captured(cfg: &Config, req: CaptureRequest) -> Result<CaptureResult, 
         && !first.cancelled
         && is_transient_wsl_com_error(first.exit_code, &first.stdout, &first.stderr)
     {
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(120));
         return run_captured_once(cfg, &req);
     }
     Ok(first)
@@ -686,6 +683,161 @@ fn keepalive_pid_path() -> PathBuf {
     local_data_dir().join("keepalive.pid")
 }
 
+fn daemon_pid_path() -> PathBuf {
+    local_data_dir().join("daemon.pid")
+}
+
+fn daemon_log_path() -> PathBuf {
+    local_data_dir().join("daemon.log")
+}
+
+fn append_daemon_log(msg: &str) {
+    let dir = local_data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let path = daemon_log_path();
+    // Keep log file bounded (< 256KB)
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 256 * 1024 {
+            let _ = fs::write(&path, b"");
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{}] {}", ts, msg);
+    }
+}
+
+pub fn daemon_status() -> (bool, Option<u32>, Option<&'static str>) {
+    let p = daemon_pid_path();
+    if let Ok(text) = fs::read_to_string(&p) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            if process_alive(pid) {
+                return (true, Some(pid), process_priority_name(pid));
+            }
+        }
+    }
+    (false, None, None)
+}
+
+/// High-priority boot-time & always-on supervisor daemon for Debian WSL1.
+/// Runs with HIGH_PRIORITY_CLASS, holds single-instance mutex, and supervises
+/// a warm WSL1 sleep process with 0% idle CPU via WaitForSingleObject.
+pub fn run_daemon(cfg: &Config) -> i32 {
+    install_ctrl_handler();
+    let high_ok = set_current_high_priority();
+
+    let mutex_name = format!("Global\\WslBridgeDaemon-{}", cfg.distro);
+    let _guard = match NamedMutex::try_acquire(&mutex_name) {
+        Ok(Some(g)) => g,
+        Ok(None) => {
+            append_daemon_log("daemon already running; exiting duplicate instance");
+            return 0;
+        }
+        Err(_) => {
+            // Fallback to Local namespace if Global creation is denied
+            let local_name = format!("Local\\WslBridgeDaemon-{}", cfg.distro);
+            match NamedMutex::try_acquire(&local_name) {
+                Ok(Some(g)) => g,
+                Ok(None) => return 0,
+                Err(e) => {
+                    append_daemon_log(&format!("mutex error: {}", e));
+                    return 1;
+                }
+            }
+        }
+    };
+
+    let dir = local_data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let my_pid = std::process::id();
+    let _ = fs::write(daemon_pid_path(), my_pid.to_string());
+    append_daemon_log(&format!(
+        "daemon started pid={} high_priority={} distro={} user={}",
+        my_pid, high_ok, cfg.distro, cfg.user
+    ));
+
+    let mut backoff_sec: u64 = 2;
+    while !ctrl_triggered() {
+        let mut child = match Command::new(WSL_EXE)
+            .args([
+                "-d",
+                &cfg.distro,
+                "-u",
+                &cfg.user,
+                "--exec",
+                "/bin/sleep",
+                "infinity",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | HIGH_PRIORITY_CLASS)
+            .spawn()
+        {
+            Ok(c) => {
+                append_daemon_log(&format!(
+                    "supervised wsl keepalive started child_pid={}",
+                    c.id()
+                ));
+                c
+            }
+            Err(e) => {
+                append_daemon_log(&format!(
+                    "failed to spawn wsl keepalive: {} (retry in {}s)",
+                    e, backoff_sec
+                ));
+                for _ in 0..(backoff_sec * 10) {
+                    if ctrl_triggered() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                backoff_sec = (backoff_sec * 2).min(15);
+                continue;
+            }
+        };
+
+        let started_at = Instant::now();
+        loop {
+            if wait_child_ms(&child, 500) {
+                let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                append_daemon_log(&format!(
+                    "wsl keepalive exited rc={} after {}s",
+                    code,
+                    started_at.elapsed().as_secs()
+                ));
+                break;
+            }
+            if ctrl_triggered() {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+
+        if ctrl_triggered() {
+            break;
+        }
+        if started_at.elapsed() >= Duration::from_secs(30) {
+            backoff_sec = 2;
+        }
+        for _ in 0..(backoff_sec * 10) {
+            if ctrl_triggered() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        backoff_sec = (backoff_sec * 2).min(15);
+    }
+
+    let _ = fs::remove_file(daemon_pid_path());
+    append_daemon_log("daemon stopped cleanly");
+    0
+}
+
 pub fn keepalive_status() -> (bool, Option<u32>) {
     let p = keepalive_pid_path();
     if let Ok(text) = fs::read_to_string(&p) {
@@ -707,6 +859,7 @@ pub fn keepalive_start(cfg: &Config) -> Result<u32, String> {
     let pid = spawn_detached_no_inherit(
         WSL_EXE,
         &["-d", &cfg.distro, "-u", &cfg.user, "--exec", "/bin/sleep", "infinity"],
+        true,
     )?;
     fs::write(keepalive_pid_path(), pid.to_string())
         .map_err(|e| format!("write keepalive pid failed: {}", e))?;
@@ -742,6 +895,7 @@ done
 "#;
 
     let (ka_running, ka_pid) = keepalive_status();
+    let (dm_running, dm_pid, dm_prio) = daemon_status();
     match run_bash_captured(
         cfg,
         probe_script,
@@ -790,6 +944,7 @@ done
 
             Value::obj(vec![
                 ("ok", Value::Bool(res.exit_code == 0)),
+                ("version", Value::Str(env!("CARGO_PKG_VERSION").to_string())),
                 ("distro", Value::Str(cfg.distro.clone())),
                 ("configured_user", Value::Str(cfg.user.clone())),
                 ("effective_user", Value::Str(user)),
@@ -800,6 +955,15 @@ done
                 ("kernel", Value::Str(kernel)),
                 ("mounts", Value::Array(mounts)),
                 ("tools", Value::Object(tools)),
+                ("daemon_running", Value::Bool(dm_running)),
+                (
+                    "daemon_pid",
+                    dm_pid.map(|p| Value::Int(p as i64)).unwrap_or(Value::Null),
+                ),
+                (
+                    "daemon_priority",
+                    dm_prio.map(|s| Value::Str(s.to_string())).unwrap_or(Value::Null),
+                ),
                 ("keepalive_running", Value::Bool(ka_running)),
                 (
                     "keepalive_pid",
@@ -812,6 +976,7 @@ done
             ("ok", Value::Bool(false)),
             ("distro", Value::Str(cfg.distro.clone())),
             ("error", Value::Str(e)),
+            ("daemon_running", Value::Bool(dm_running)),
             ("keepalive_running", Value::Bool(ka_running)),
         ]),
     }
@@ -837,7 +1002,9 @@ pub fn bg_start(
         _ => "/dev/null".to_string(),
     };
 
-    let pid_win = local_data_dir().join("tmp").join(format!("bg-{}.pid", next_unique_tag()));
+    let pid_win = local_data_dir()
+        .join("tmp")
+        .join(format!("bg-{}.pid", next_unique_tag()));
     if let Some(parent) = pid_win.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -894,23 +1061,22 @@ pub fn bg_start(
     let mut pgid_opt: Option<i64> = None;
     while wait_start.elapsed() < Duration::from_secs(10) {
         if let Ok(text) = fs::read_to_string(&pid_win) {
-            let trimmed = text.trim();
-            if let Ok(p) = trimmed.parse::<i64>() {
+            if let Ok(p) = text.trim().parse::<i64>() {
                 pgid_opt = Some(p);
                 break;
             }
         }
-        if let Ok(Some(status)) = child.try_wait() {
+        if wait_child_ms(&child, 20) {
             if let Ok(text) = fs::read_to_string(&pid_win) {
                 if let Ok(p) = text.trim().parse::<i64>() {
                     pgid_opt = Some(p);
                     break;
                 }
             }
+            let code = child.wait().map(|s| s.code().unwrap_or(1)).unwrap_or(1);
             let _ = fs::remove_file(&pid_win);
-            return Err(format!("bg launcher exited early (rc={})", status.code().unwrap_or(1)));
+            return Err(format!("bg launcher exited early (rc={})", code));
         }
-        thread::sleep(Duration::from_millis(25));
     }
     let _ = fs::remove_file(&pid_win);
     let pgid = pgid_opt.ok_or_else(|| "timed out waiting for bg process pid".to_string())?;

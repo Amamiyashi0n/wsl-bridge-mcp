@@ -1,12 +1,12 @@
 [package]
 name = "wsl-bridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Direct pass-through bridge and MCP server for Debian WSL1 on Windows"
+description = "Direct pass-through bridge, high-priority boot daemon, and MCP server for Debian WSL1 on Windows"
 
 [profile.release]
-opt-level = "z"
-lto = true
+opt-level = 3
+lto = "fat"
 codegen-units = 1
-strip = true
+strip = "symbols"
 panic = "abort"
