@@ -1,36 +1,45 @@
 # wsl-bridge
 
-Native Windows x64 direct pass-through bridge, high-priority boot daemon, and built-in MCP server for **Debian WSL1** (zero external crate dependencies, single-file Rust binary).
+Native Windows x64 direct pass-through bridge, high-priority boot daemon/broker, and built-in MCP server for **Debian WSL1** (zero external crate dependencies, single-file Rust binary).
 
 ## Features
 
+- **Ultra-Low-Latency Loopback Broker (`v0.3.0`)**:
+  - Exploits WSL1's shared `127.0.0.1` network stack (256-bit random Token auth + `TCP_NODELAY` + 5-byte binary streaming frames).
+  - Eliminates per-call `wsl.exe` COM activation overhead: **~1.1ms** MCP `wsl_status`, **~4.4ms** MCP `wsl_exec`, **~10ms** MCP `wsl_bash`, **~22ms** CLI `bash.exe`.
+  - Automatically falls back to direct `wsl.exe --exec` for interactive console TTYs or when `WSL_BRIDGE_NO_BROKER=1`.
 - **Drop-in POSIX Shell Pass-Through (`bash.exe` / `sh.exe`)**:
-  - Direct Win32 `CreateProcessW` pass-through to `wsl.exe -d Debian -u amamiya --exec` (no `cmd.exe` or PowerShell re-quoting).
-  - Lossless UTF-8 argv & `--cd` pass-through (automatic pure-ASCII Base64 Perl trampoline for non-ASCII args, bypassing Windows 10 Inbox `wsl.exe` CP936/ANSI mangling).
-  - Raw binary `stdin`/`stdout`/`stderr` pass-through (no UTF-8 BOM, no LF/CRLF conversion).
-  - Automatic CWD inheritance, Windows drive script path conversion (`C:\...` -> `/mnt/c/...`), `>20KB` `-c` script auto-staging with intact `stdin`, and cached `WSLENV` whitelisted env forwarding.
-- **Structured CLI Execution (`wsl-bridge exec`)**:
-  - Exact argv pass-through, `--cwd`, `--env K=V`, and `--sudo` (passwordless `sudo -n`).
-- **Built-in Zero-Dependency MCP Server (`wsl-bridge mcp`)**:
-  - Supports both newline-delimited JSON-RPC 2.0 and `Content-Length` stdio framing.
+  - Lossless UTF-8 argv, `--cd`, and env pass-through (CJK, Emoji, 4-byte UTF-8).
+  - Raw binary `stdin`/`stdout`/`stderr` (all 256 byte values, no UTF-8 BOM, no LF/CRLF mangling).
+- **Built-in Zero-Dependency MCP Server (`wsl-bridge mcp`)** & **Linux MCP Proxy (`wsl-bridge mcp-proxy`)**:
+  - Supports newline JSON-RPC 2.0 and `Content-Length` framing.
   - Tools: `wsl_exec`, `wsl_bash`, `wsl_path`, `wsl_status`, `wsl_bg_start`, `wsl_bg_stop`.
-  - Per-command Linux PGID isolation (`setsid -w`) with automatic `SIGTERM` -> `SIGKILL` process-tree cleanup on timeout or `notifications/cancelled`.
-- **WSL1 Linux MCP Proxy (`wsl-bridge mcp-proxy`)**:
-  - Zero-pollution binary stdio pass-through for any MCP server installed inside Debian WSL1 (non-login `--exec`, clean EOF/PGID teardown).
-- **High-Priority Boot Supervisor Daemon (`wsl-bridge daemon`)**:
-  - Runs at **system boot even with no user logged on** via Task Scheduler (`BootTrigger` + `LogonType=S4U` + `RunLevel=HighestAvailable` + `Priority=1`), plus sets `HIGH_PRIORITY_CLASS` directly on both supervisor and supervised WSL1 keepalive process.
-  - Uses Win32 `WaitForSingleObject` event-driven waiting (0% idle CPU, instant wakeup) and auto-restarts with exponential backoff if WSL1 stops.
+  - Per-command Linux PGID isolation with automatic `SIGTERM` -> `SIGKILL` cleanup on timeout or cancellation.
+- **High-Priority Boot Auto-Start (`WslBridgeDaemon`)**:
+  - Starts automatically at Windows boot (`BootTrigger` + `LogonType=S4U` + `RunLevel=HighestAvailable` + `Priority=1`), **even when no user is logged on**, with `HIGH_PRIORITY_CLASS` on both supervisor and supervised WSL1 broker.
 
-## Build (Speed-Optimized Native)
+## Cross-Compilation in Debian WSL1 (Primary Build Flow)
 
-```powershell
-$env:RUSTFLAGS = "-C target-cpu=native"
-cargo build --release
+Install toolchain once inside Debian WSL1:
+
+```bash
+sudo apt-get install -y mingw-w64 gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 binutils-mingw-w64-x86-64 rustup
+rustup toolchain install stable && rustup target add x86_64-pc-windows-gnu
 ```
 
-Copy `target\release\wsl-bridge.exe` into `C:\Users\Amamiya\Tools\wsl-bridge\` as `wsl-bridge.exe`, `bash.exe`, and `sh.exe`.
+Build directly inside Debian WSL1 (verifies PE imports contain only standard Windows system DLLs):
 
-## High-Priority Auto-Start at System Boot (No User Logon Required)
+```bash
+bash scripts/build-cross.sh
+```
+
+Or build + stop daemon + deploy + restart daemon from Windows PowerShell:
+
+```powershell
+.\scripts\build-via-wsl.ps1 -Deploy
+```
+
+## High-Priority Boot Auto-Start (No User Logon Required)
 
 ```powershell
 # Install and start immediately (run elevated as target Windows user)
