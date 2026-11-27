@@ -1,0 +1,958 @@
+use crate::json::{base64_encode, Value};
+use crate::pathconv::{is_windows_drive_path, resolve_cwd_for_wsl, win_to_linux};
+use crate::win::{
+    ctrl_triggered, install_ctrl_handler, kill_pid, local_data_dir, process_alive,
+    spawn_detached_no_inherit, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+};
+use std::collections::BTreeSet;
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
+const LARGE_SCRIPT_THRESHOLD: usize = 20 * 1024;
+const DEFAULT_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const PERL_B64_EXEC: &str = "use MIME::Base64; exec map { decode_base64($_) } @ARGV";
+
+static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub distro: String,
+    pub user: String,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        let distro = env::var("WSL_BRIDGE_DISTRO")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Debian".to_string());
+        let user = env::var("WSL_BRIDGE_USER")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "amamiya".to_string());
+        Self { distro, user }
+    }
+}
+
+fn next_unique_tag() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{}", std::process::id(), ts, seq)
+}
+
+fn has_non_ascii(program: &str, args: &[String]) -> bool {
+    !program.is_ascii() || args.iter().any(|a| !a.is_ascii())
+}
+
+pub fn push_utf8_safe_exec(cmd: &mut Command, program: &str, args: &[String]) {
+    if has_non_ascii(program, args) {
+        cmd.args(["/usr/bin/perl", "-e", PERL_B64_EXEC, "--"]);
+        cmd.arg(base64_encode(program.as_bytes()));
+        for a in args {
+            cmd.arg(base64_encode(a.as_bytes()));
+        }
+    } else {
+        cmd.arg(program);
+        cmd.args(args);
+    }
+}
+
+fn is_transient_wsl_com_error(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> bool {
+    if exit_code == -1
+        || (exit_code == 1 && stderr.is_empty() && stdout.len() >= 4 && stdout.contains(&0u8))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_safe_passthrough_var(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "PATH"
+            | "PATHEXT"
+            | "HOME"
+            | "USERPROFILE"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "TEMP"
+            | "TMP"
+            | "COMSPEC"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "WSLENV"
+            | "PWD"
+            | "OLDPWD"
+            | "SHELL"
+            | "USER"
+            | "LOGNAME"
+            | "USERNAME"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "PROGRAMDATA"
+            | "OS"
+    ) {
+        return false;
+    }
+    if matches!(
+        upper.as_str(),
+        "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "NO_PROXY"
+            | "ALL_PROXY"
+            | "TERM"
+            | "COLORTERM"
+            | "CI"
+            | "NO_COLOR"
+            | "FORCE_COLOR"
+            | "CLICOLOR"
+            | "CLICOLOR_FORCE"
+            | "LANG"
+            | "LC_ALL"
+            | "TZ"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "NODE_ENV"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+    ) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "GIT_",
+        "CLAUDE_",
+        "CODEX_",
+        "ZCODE_",
+        "ANTHROPIC_",
+        "OPENAI_",
+        "GEMINI_",
+        "AGY_",
+        "CURSOR_",
+        "OPENCODE_",
+        "GH_",
+        "GITHUB_",
+        "CARGO_",
+        "PIP_",
+        "UV_",
+        "NPM_CONFIG_",
+    ];
+    PREFIXES.iter().any(|p| upper.starts_with(p))
+}
+
+pub fn build_wslenv(extra_keys: &[String]) -> String {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    if let Ok(existing) = env::var("WSLENV") {
+        for part in existing.split(':') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                keys.insert(trimmed.to_string());
+            }
+        }
+    }
+    for (k, _) in env::vars() {
+        if is_safe_passthrough_var(&k) {
+            keys.insert(format!("{}/u", k));
+        }
+    }
+    if let Ok(custom) = env::var("WSL_BRIDGE_ENV_PASSTHROUGH") {
+        for part in custom.split(|c| c == ',' || c == ';' || c == ':') {
+            let k = part.trim();
+            if !k.is_empty() && env::var_os(k).is_some() {
+                keys.insert(format!("{}/u", k));
+            }
+        }
+    }
+    for k in extra_keys {
+        if !k.is_empty() && k != "WSLENV" {
+            keys.insert(format!("{}/u", k));
+        }
+    }
+    keys.into_iter().collect::<Vec<_>>().join(":")
+}
+
+struct TempScriptGuard {
+    win_path: PathBuf,
+    linux_path: String,
+}
+
+impl TempScriptGuard {
+    fn create(script: &str) -> Result<Self, String> {
+        let dir = local_data_dir().join("tmp");
+        fs::create_dir_all(&dir).map_err(|e| format!("create tmp dir failed: {}", e))?;
+        let file_name = format!("cmd-{}.sh", next_unique_tag());
+        let win_path = dir.join(file_name);
+        fs::write(&win_path, script.as_bytes())
+            .map_err(|e| format!("write temp script failed: {}", e))?;
+        let linux_path = win_to_linux(&win_path.to_string_lossy());
+        Ok(Self {
+            win_path,
+            linux_path,
+        })
+    }
+}
+
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.win_path);
+    }
+}
+
+pub fn kill_linux_pgid(cfg: &Config, pgid_file: &str) {
+    let kill_script = r#"p=$(cat "$1" 2>/dev/null || true); rm -f "$1"; if [ -n "$p" ]; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.25; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; fi"#;
+    let _ = Command::new(WSL_EXE)
+        .args([
+            "-d",
+            &cfg.distro,
+            "-u",
+            &cfg.user,
+            "--exec",
+            "/bin/sh",
+            "-c",
+            kill_script,
+            "_",
+            pgid_file,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+pub fn kill_linux_pgid_direct(cfg: &Config, pgid: i64) -> Result<bool, String> {
+    if pgid <= 1 {
+        return Err("invalid pgid".to_string());
+    }
+    let script = r#"p="$1"; if /bin/kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.3; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; echo KILLED; else echo NOT_FOUND; fi"#;
+    let out = Command::new(WSL_EXE)
+        .args([
+            "-d",
+            &cfg.distro,
+            "-u",
+            &cfg.user,
+            "--exec",
+            "/bin/sh",
+            "-c",
+            script,
+            "_",
+            &pgid.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("failed to spawn wsl.exe: {}", e))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(stdout.contains("KILLED"))
+}
+
+pub fn run_shell_passthrough(cfg: &Config, shell_path: &str, args: &[String]) -> i32 {
+    install_ctrl_handler();
+    let mut staged_script: Option<TempScriptGuard> = None;
+    let mut forwarded: Vec<String> = Vec::with_capacity(args.len() + 2);
+
+    let mut i = 0usize;
+    let mut saw_c = false;
+    let mut saw_double_dash = false;
+    let mut converted_script_file = false;
+
+    while i < args.len() {
+        let a = &args[i];
+        if !saw_c && !saw_double_dash && !converted_script_file {
+            if a == "--" {
+                saw_double_dash = true;
+                forwarded.push(a.clone());
+                i += 1;
+                continue;
+            }
+            if a == "-c"
+                || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a[1..].contains('c')
+                    && a[1..].chars().all(|c| c.is_ascii_alphabetic()))
+            {
+                saw_c = true;
+                if i + 1 < args.len() {
+                    let script = &args[i + 1];
+                    if script.len() > LARGE_SCRIPT_THRESHOLD {
+                        match TempScriptGuard::create(script) {
+                            Ok(guard) => {
+                                let flag_without_c: String = a.chars().filter(|&c| c != 'c').collect();
+                                if flag_without_c.len() > 1 {
+                                    forwarded.push(flag_without_c);
+                                }
+                                forwarded.push(guard.linux_path.clone());
+                                staged_script = Some(guard);
+                                if i + 2 < args.len() {
+                                    forwarded.extend_from_slice(&args[i + 3..]);
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                eprintln!("wsl-bridge: {}", e);
+                                return 1;
+                            }
+                        }
+                    } else {
+                        forwarded.push(a.clone());
+                        forwarded.push(script.clone());
+                        i += 2;
+                        continue;
+                    }
+                } else {
+                    forwarded.push(a.clone());
+                    i += 1;
+                    continue;
+                }
+            } else if a == "-s" {
+                forwarded.push(a.clone());
+                forwarded.extend_from_slice(&args[i + 1..]);
+                break;
+            } else if !a.starts_with('-') {
+                converted_script_file = true;
+                if is_windows_drive_path(a) {
+                    forwarded.push(win_to_linux(a));
+                } else {
+                    forwarded.push(a.clone());
+                }
+                i += 1;
+                continue;
+            }
+        }
+        forwarded.push(a.clone());
+        i += 1;
+    }
+
+    let mut cmd = Command::new(WSL_EXE);
+    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    if let Some(cwd) = resolve_cwd_for_wsl(None) {
+        if cwd.is_ascii() {
+            cmd.args(["--cd", &cwd]);
+        }
+    }
+    cmd.arg("--exec");
+    push_utf8_safe_exec(&mut cmd, shell_path, &forwarded);
+
+    let wslenv = build_wslenv(&[]);
+    if !wslenv.is_empty() {
+        cmd.env("WSLENV", wslenv);
+    }
+
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("wsl-bridge: failed to spawn wsl.exe: {}", e);
+            return 127;
+        }
+    };
+
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) => {
+                if ctrl_triggered() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 130;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break 1,
+        }
+    };
+    drop(staged_script);
+    code
+}
+
+pub fn run_exec_passthrough(
+    cfg: &Config,
+    cwd: Option<&str>,
+    env_pairs: &[(String, String)],
+    sudo: bool,
+    program: &str,
+    args: &[String],
+) -> i32 {
+    install_ctrl_handler();
+    let mut cmd = Command::new(WSL_EXE);
+    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    if let Some(c) = resolve_cwd_for_wsl(cwd) {
+        if c.is_ascii() {
+            cmd.args(["--cd", &c]);
+        }
+    }
+    cmd.arg("--exec");
+
+    let extra_keys: Vec<String> = env_pairs.iter().map(|(k, _)| k.clone()).collect();
+    let mut target_prog = program.to_string();
+    let mut target_args: Vec<String> = args.to_vec();
+    if sudo {
+        let mut sudo_args: Vec<String> = vec!["-n".to_string()];
+        if !env_pairs.is_empty() {
+            sudo_args.push("/usr/bin/env".to_string());
+            for (k, v) in env_pairs {
+                sudo_args.push(format!("{}={}", k, v));
+            }
+        }
+        sudo_args.push(target_prog);
+        sudo_args.extend(target_args);
+        target_prog = "/usr/bin/sudo".to_string();
+        target_args = sudo_args;
+    } else {
+        for (k, v) in env_pairs {
+            cmd.env(k, v);
+        }
+    }
+    push_utf8_safe_exec(&mut cmd, &target_prog, &target_args);
+
+    let wslenv = build_wslenv(&extra_keys);
+    if !wslenv.is_empty() {
+        cmd.env("WSLENV", wslenv);
+    }
+
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("wsl-bridge: failed to spawn wsl.exe: {}", e);
+            return 127;
+        }
+    };
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code().unwrap_or(1),
+            Ok(None) => {
+                if ctrl_triggered() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return 130;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return 1,
+        }
+    }
+}
+
+pub struct CaptureRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub stdin: Option<Vec<u8>>,
+    pub sudo: bool,
+    pub timeout_sec: u64,
+    pub max_output_bytes: usize,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+pub struct CaptureResult {
+    pub exit_code: i32,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+}
+
+fn read_capped<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let take = (cap - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (buf, truncated)
+}
+
+fn run_captured_once(cfg: &Config, req: &CaptureRequest) -> Result<CaptureResult, String> {
+    let start = Instant::now();
+    let pgid_file = format!("/tmp/wslb-pgid-{}", next_unique_tag());
+    let max_bytes = if req.max_output_bytes == 0 {
+        DEFAULT_MAX_OUTPUT_BYTES
+    } else {
+        req.max_output_bytes
+    };
+
+    let mut cmd = Command::new(WSL_EXE);
+    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    if let Some(c) = resolve_cwd_for_wsl(req.cwd.as_deref()) {
+        if c.is_ascii() {
+            cmd.args(["--cd", &c]);
+        }
+    }
+
+    let wrapper = r#"pf="$1"; shift; /usr/bin/setsid -w /bin/sh -c 'echo $$ > "$1"; shift; exec "$@"' _ "$pf" "$@"; rc=$?; rm -f "$pf"; exit $rc"#;
+    cmd.args(["--exec", "/bin/sh", "-c", wrapper, "_", &pgid_file]);
+
+    let extra_keys: Vec<String> = req.env.iter().map(|(k, _)| k.clone()).collect();
+    let mut target_prog = req.program.clone();
+    let mut target_args = req.args.clone();
+    if req.sudo {
+        let mut sudo_args = vec!["-n".to_string()];
+        if !req.env.is_empty() {
+            sudo_args.push("/usr/bin/env".to_string());
+            for (k, v) in &req.env {
+                sudo_args.push(format!("{}={}", k, v));
+            }
+        }
+        sudo_args.push(target_prog);
+        sudo_args.extend(target_args);
+        target_prog = "/usr/bin/sudo".to_string();
+        target_args = sudo_args;
+    } else {
+        for (k, v) in &req.env {
+            cmd.env(k, v);
+        }
+    }
+    push_utf8_safe_exec(&mut cmd, &target_prog, &target_args);
+
+    let wslenv = build_wslenv(&extra_keys);
+    if !wslenv.is_empty() {
+        cmd.env("WSLENV", wslenv);
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn wsl.exe: {}", e))?;
+
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take().ok_or("missing child stdout")?;
+    let child_stderr = child.stderr.take().ok_or("missing child stderr")?;
+
+    let stdin_data = req.stdin.clone();
+    let stdin_handle = thread::spawn(move || {
+        if let (Some(mut writer), Some(data)) = (child_stdin, stdin_data) {
+            let _ = writer.write_all(&data);
+            let _ = writer.flush();
+        }
+    });
+
+    let stdout_handle = thread::spawn(move || read_capped(child_stdout, max_bytes));
+    let stderr_handle = thread::spawn(move || read_capped(child_stderr, max_bytes));
+
+    let timeout = if req.timeout_sec == 0 {
+        Duration::from_secs(120)
+    } else {
+        Duration::from_secs(req.timeout_sec)
+    };
+
+    let mut timed_out = false;
+    let mut cancelled = false;
+    let exit_code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) => {
+                if let Some(ref c) = req.cancel {
+                    if c.load(Ordering::SeqCst) {
+                        cancelled = true;
+                        kill_linux_pgid(cfg, &pgid_file);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break 130;
+                    }
+                }
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_linux_pgid(cfg, &pgid_file);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break 124;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                kill_linux_pgid(cfg, &pgid_file);
+                return Err(format!("wait failed: {}", e));
+            }
+        }
+    };
+
+    let _ = stdin_handle.join();
+    let (stdout, stdout_truncated) = stdout_handle.join().unwrap_or_else(|_| (Vec::new(), false));
+    let (stderr, stderr_truncated) = stderr_handle.join().unwrap_or_else(|_| (Vec::new(), false));
+
+    Ok(CaptureResult {
+        exit_code,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+        timed_out,
+        cancelled,
+        duration_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+pub fn run_captured(cfg: &Config, req: CaptureRequest) -> Result<CaptureResult, String> {
+    let first = run_captured_once(cfg, &req)?;
+    if !first.timed_out
+        && !first.cancelled
+        && is_transient_wsl_com_error(first.exit_code, &first.stdout, &first.stderr)
+    {
+        thread::sleep(Duration::from_millis(150));
+        return run_captured_once(cfg, &req);
+    }
+    Ok(first)
+}
+
+pub fn run_bash_captured(
+    cfg: &Config,
+    script: &str,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    stdin: Option<Vec<u8>>,
+    login: bool,
+    sudo: bool,
+    timeout_sec: u64,
+    max_output_bytes: usize,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<CaptureResult, String> {
+    let mut bash_args: Vec<String> = Vec::new();
+    if login {
+        bash_args.push("-l".to_string());
+    }
+    let _staged: Option<TempScriptGuard>;
+    if script.len() > LARGE_SCRIPT_THRESHOLD {
+        let guard = TempScriptGuard::create(script)?;
+        bash_args.push(guard.linux_path.clone());
+        bash_args.extend(args);
+        _staged = Some(guard);
+    } else {
+        bash_args.push("-c".to_string());
+        bash_args.push(script.to_string());
+        if !args.is_empty() {
+            bash_args.push("bash".to_string());
+            bash_args.extend(args);
+        }
+        _staged = None;
+    }
+
+    run_captured(
+        cfg,
+        CaptureRequest {
+            program: "/usr/bin/bash".to_string(),
+            args: bash_args,
+            cwd,
+            env,
+            stdin,
+            sudo,
+            timeout_sec,
+            max_output_bytes,
+            cancel,
+        },
+    )
+}
+
+fn keepalive_pid_path() -> PathBuf {
+    local_data_dir().join("keepalive.pid")
+}
+
+pub fn keepalive_status() -> (bool, Option<u32>) {
+    let p = keepalive_pid_path();
+    if let Ok(text) = fs::read_to_string(&p) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            if process_alive(pid) {
+                return (true, Some(pid));
+            }
+        }
+    }
+    (false, None)
+}
+
+pub fn keepalive_start(cfg: &Config) -> Result<u32, String> {
+    if let (true, Some(pid)) = keepalive_status() {
+        return Ok(pid);
+    }
+    let dir = local_data_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("create data dir failed: {}", e))?;
+    let pid = spawn_detached_no_inherit(
+        WSL_EXE,
+        &["-d", &cfg.distro, "-u", &cfg.user, "--exec", "/bin/sleep", "infinity"],
+    )?;
+    fs::write(keepalive_pid_path(), pid.to_string())
+        .map_err(|e| format!("write keepalive pid failed: {}", e))?;
+    Ok(pid)
+}
+
+pub fn keepalive_stop() -> bool {
+    let (alive, pid_opt) = keepalive_status();
+    let _ = fs::remove_file(keepalive_pid_path());
+    if alive {
+        if let Some(pid) = pid_opt {
+            return kill_pid(pid);
+        }
+    }
+    false
+}
+
+pub fn query_status(cfg: &Config) -> Value {
+    let probe_script = r#"
+printf 'USER=%s\n' "$(whoami 2>/dev/null || true)"
+printf 'UID=%s\n' "$(id -u 2>/dev/null || true)"
+printf 'HOME=%s\n' "$HOME"
+printf 'KERNEL=%s\n' "$(uname -a 2>/dev/null || true)"
+printf 'OS=%s\n' "$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' || true)"
+if sudo -n id -u >/dev/null 2>&1; then printf 'SUDO_NOPASSWD=true\n'; else printf 'SUDO_NOPASSWD=false\n'; fi
+for t in bash sh sudo git rg fd jq python3 curl ssh tar make gcc node; do
+  p=$(command -v "$t" 2>/dev/null || true)
+  [ -n "$p" ] && printf 'TOOL:%s=%s\n' "$t" "$p"
+done
+for d in /mnt/[a-z]; do
+  [ -d "$d" ] && printf 'MOUNT=%s\n' "$d"
+done
+"#;
+
+    let (ka_running, ka_pid) = keepalive_status();
+    match run_bash_captured(
+        cfg,
+        probe_script,
+        Vec::new(),
+        None,
+        Vec::new(),
+        None,
+        false,
+        false,
+        15,
+        256 * 1024,
+        None,
+    ) {
+        Ok(res) => {
+            let text = String::from_utf8_lossy(&res.stdout);
+            let mut user = String::new();
+            let mut uid = String::new();
+            let mut home = String::new();
+            let mut kernel = String::new();
+            let mut os_name = String::new();
+            let mut sudo_ok = false;
+            let mut tools: Vec<(String, Value)> = Vec::new();
+            let mut mounts: Vec<Value> = Vec::new();
+
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("USER=") {
+                    user = v.to_string();
+                } else if let Some(v) = line.strip_prefix("UID=") {
+                    uid = v.to_string();
+                } else if let Some(v) = line.strip_prefix("HOME=") {
+                    home = v.to_string();
+                } else if let Some(v) = line.strip_prefix("KERNEL=") {
+                    kernel = v.to_string();
+                } else if let Some(v) = line.strip_prefix("OS=") {
+                    os_name = v.to_string();
+                } else if let Some(v) = line.strip_prefix("SUDO_NOPASSWD=") {
+                    sudo_ok = v == "true";
+                } else if let Some(rest) = line.strip_prefix("TOOL:") {
+                    if let Some((k, v)) = rest.split_once('=') {
+                        tools.push((k.to_string(), Value::Str(v.to_string())));
+                    }
+                } else if let Some(v) = line.strip_prefix("MOUNT=") {
+                    mounts.push(Value::Str(v.to_string()));
+                }
+            }
+
+            Value::obj(vec![
+                ("ok", Value::Bool(res.exit_code == 0)),
+                ("distro", Value::Str(cfg.distro.clone())),
+                ("configured_user", Value::Str(cfg.user.clone())),
+                ("effective_user", Value::Str(user)),
+                ("uid", Value::Str(uid)),
+                ("home", Value::Str(home)),
+                ("sudo_nopasswd", Value::Bool(sudo_ok)),
+                ("os", Value::Str(os_name)),
+                ("kernel", Value::Str(kernel)),
+                ("mounts", Value::Array(mounts)),
+                ("tools", Value::Object(tools)),
+                ("keepalive_running", Value::Bool(ka_running)),
+                (
+                    "keepalive_pid",
+                    ka_pid.map(|p| Value::Int(p as i64)).unwrap_or(Value::Null),
+                ),
+                ("probe_duration_ms", Value::Int(res.duration_ms as i64)),
+            ])
+        }
+        Err(e) => Value::obj(vec![
+            ("ok", Value::Bool(false)),
+            ("distro", Value::Str(cfg.distro.clone())),
+            ("error", Value::Str(e)),
+            ("keepalive_running", Value::Bool(ka_running)),
+        ]),
+    }
+}
+
+pub fn bg_start(
+    cfg: &Config,
+    program: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    env: &[(String, String)],
+    log_path: Option<&str>,
+    sudo: bool,
+) -> Result<Value, String> {
+    let linux_log = match log_path {
+        Some(p) if !p.is_empty() => {
+            if is_windows_drive_path(p) {
+                win_to_linux(p)
+            } else {
+                p.to_string()
+            }
+        }
+        _ => "/dev/null".to_string(),
+    };
+
+    let pid_win = local_data_dir().join("tmp").join(format!("bg-{}.pid", next_unique_tag()));
+    if let Some(parent) = pid_win.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let pid_linux = win_to_linux(&pid_win.to_string_lossy());
+    let launcher = r#"pf="$1"; log="$2"; shift 2; setsid -w /bin/sh -c 'echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' _ "$pf" "$log" "$@""#;
+    let mut full_args: Vec<String> = vec![
+        "-c".to_string(),
+        launcher.to_string(),
+        "_".to_string(),
+        pid_linux,
+        linux_log.clone(),
+    ];
+    if sudo {
+        full_args.push("/usr/bin/sudo".to_string());
+        full_args.push("-n".to_string());
+        if !env.is_empty() {
+            full_args.push("/usr/bin/env".to_string());
+            for (k, v) in env {
+                full_args.push(format!("{}={}", k, v));
+            }
+        }
+    }
+    full_args.push(program.to_string());
+    full_args.extend(args.iter().cloned());
+
+    let mut cmd = Command::new(WSL_EXE);
+    cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
+    if let Some(c) = resolve_cwd_for_wsl(cwd) {
+        if c.is_ascii() {
+            cmd.args(["--cd", &c]);
+        }
+    }
+    cmd.arg("--exec");
+    push_utf8_safe_exec(&mut cmd, "/bin/sh", &full_args);
+
+    let extra_keys: Vec<String> = env.iter().map(|(k, _)| k.clone()).collect();
+    if !sudo {
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+    }
+    let wslenv = build_wslenv(&extra_keys);
+    if !wslenv.is_empty() {
+        cmd.env("WSLENV", wslenv);
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn bg process: {}", e))?;
+    let wait_start = Instant::now();
+    let mut pgid_opt: Option<i64> = None;
+    while wait_start.elapsed() < Duration::from_secs(10) {
+        if let Ok(text) = fs::read_to_string(&pid_win) {
+            let trimmed = text.trim();
+            if let Ok(p) = trimmed.parse::<i64>() {
+                pgid_opt = Some(p);
+                break;
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(text) = fs::read_to_string(&pid_win) {
+                if let Ok(p) = text.trim().parse::<i64>() {
+                    pgid_opt = Some(p);
+                    break;
+                }
+            }
+            let _ = fs::remove_file(&pid_win);
+            return Err(format!("bg launcher exited early (rc={})", status.code().unwrap_or(1)));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let _ = fs::remove_file(&pid_win);
+    let pgid = pgid_opt.ok_or_else(|| "timed out waiting for bg process pid".to_string())?;
+
+    Ok(Value::obj(vec![
+        ("detached", Value::Bool(true)),
+        ("pid", Value::Int(pgid)),
+        ("pgid", Value::Int(pgid)),
+        ("log_path", Value::Str(linux_log)),
+        ("distro", Value::Str(cfg.distro.clone())),
+        ("user", Value::Str(cfg.user.clone())),
+    ]))
+}
+
+pub fn capture_result_to_json(res: &CaptureResult, include_base64: bool) -> Value {
+    let mut entries = vec![
+        ("exit_code", Value::Int(res.exit_code as i64)),
+        (
+            "stdout",
+            Value::Str(String::from_utf8_lossy(&res.stdout).to_string()),
+        ),
+        (
+            "stderr",
+            Value::Str(String::from_utf8_lossy(&res.stderr).to_string()),
+        ),
+        ("stdout_truncated", Value::Bool(res.stdout_truncated)),
+        ("stderr_truncated", Value::Bool(res.stderr_truncated)),
+        ("timed_out", Value::Bool(res.timed_out)),
+        ("cancelled", Value::Bool(res.cancelled)),
+        ("duration_ms", Value::Int(res.duration_ms as i64)),
+    ];
+    if include_base64 {
+        entries.push(("stdout_base64", Value::Str(base64_encode(&res.stdout))));
+        entries.push(("stderr_base64", Value::Str(base64_encode(&res.stderr))));
+    }
+    Value::obj(entries)
+}
