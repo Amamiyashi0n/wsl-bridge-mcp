@@ -1,3 +1,4 @@
+use crate::broker_client::try_mcp_proxy;
 use crate::pathconv::resolve_cwd_for_wsl;
 use crate::win::{ctrl_triggered, install_ctrl_handler, wait_child_ms, CREATE_NO_WINDOW};
 use crate::wsl::{build_wslenv, kill_linux_pgid, push_utf8_safe_exec, Config, WSL_EXE};
@@ -16,6 +17,9 @@ pub fn run_mcp_proxy(
     program: &str,
     args: &[String],
 ) -> i32 {
+    if let Some(rc) = try_mcp_proxy(cfg, cwd, env_pairs, program, args) {
+        return rc;
+    }
     install_ctrl_handler();
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)

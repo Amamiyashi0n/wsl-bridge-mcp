@@ -1,6 +1,8 @@
+use crate::broker_client;
 use crate::json::{base64_encode, Value};
 use crate::pathconv::{is_windows_drive_path, resolve_cwd_for_wsl, win_to_linux};
 use crate::win::{
+    is_console_tty, random_token_hex,
     ctrl_triggered, install_ctrl_handler, kill_pid, local_data_dir, process_alive,
     process_priority_name, set_current_high_priority, spawn_detached_no_inherit, wait_child_ms,
     NamedMutex, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, HIGH_PRIORITY_CLASS,
@@ -21,6 +23,7 @@ pub const WSL_EXE: &str = r"C:\Windows\System32\wsl.exe";
 const LARGE_SCRIPT_THRESHOLD: usize = 20 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const PERL_B64_EXEC: &str = "use MIME::Base64; exec map { decode_base64($_) } @ARGV";
+const EMBEDDED_BROKER_PY: &str = include_str!("broker.py");
 
 static SEQ_COUNTER: AtomicU64 = AtomicU64::new(1);
 static BASE_WSLENV_CACHE: OnceLock<Vec<String>> = OnceLock::new();
@@ -197,6 +200,32 @@ pub fn build_wslenv(extra_keys: &[String]) -> String {
     keys.into_iter().collect::<Vec<_>>().join(":")
 }
 
+
+pub fn collect_passthrough_env(extra: &[(String, String)]) -> Vec<(String, String)> {
+    let mut map = std::collections::BTreeMap::new();
+    for (k, v) in env::vars() {
+        if is_safe_passthrough_var(&k) {
+            map.insert(k, v);
+        }
+    }
+    if let Ok(custom) = env::var("WSL_BRIDGE_ENV_PASSTHROUGH") {
+        for part in custom.split(|c| c == ',' || c == ';' || c == ':') {
+            let k = part.trim();
+            if !k.is_empty() {
+                if let Ok(v) = env::var(k) {
+                    map.insert(k.to_string(), v);
+                }
+            }
+        }
+    }
+    for (k, v) in extra {
+        if !k.is_empty() && k != "WSLENV" {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    map.into_iter().collect()
+}
+
 struct TempScriptGuard {
     win_path: PathBuf,
     linux_path: String,
@@ -250,6 +279,9 @@ pub fn kill_linux_pgid_direct(cfg: &Config, pgid: i64) -> Result<bool, String> {
     if pgid <= 1 {
         return Err("invalid pgid".to_string());
     }
+    if let Some(res) = broker_client::try_bg_stop(cfg, pgid) {
+        return res;
+    }
     let script = r#"p="$1"; if /bin/kill -0 -"$p" 2>/dev/null || /bin/kill -0 "$p" 2>/dev/null; then /bin/kill -TERM -"$p" "$p" 2>/dev/null || true; sleep 0.25; /bin/kill -KILL -"$p" "$p" 2>/dev/null || true; echo KILLED; else echo NOT_FOUND; fi"#;
     let out = Command::new(WSL_EXE)
         .args([
@@ -273,6 +305,29 @@ pub fn kill_linux_pgid_direct(cfg: &Config, pgid: i64) -> Result<bool, String> {
 }
 
 pub fn run_shell_passthrough(cfg: &Config, shell_path: &str, args: &[String]) -> i32 {
+    if !is_console_tty() {
+        // Convert leading Windows drive script path argument (e.g. bash C:\path\script.sh)
+        let mut broker_args: Vec<String> = Vec::with_capacity(args.len());
+        let mut saw_c_or_dash = false;
+        let mut converted = false;
+        for a in args {
+            if !saw_c_or_dash && !converted {
+                if a == "--" || a == "-c" || a == "-s" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
+                    saw_c_or_dash = true;
+                } else if !a.starts_with('-') {
+                    converted = true;
+                    if is_windows_drive_path(a) {
+                        broker_args.push(win_to_linux(a));
+                        continue;
+                    }
+                }
+            }
+            broker_args.push(a.clone());
+        }
+        if let Some(rc) = broker_client::try_exec_passthrough(cfg, None, &[], false, shell_path, &broker_args) {
+            return rc;
+        }
+    }
     install_ctrl_handler();
     let mut staged_script: Option<TempScriptGuard> = None;
     let mut forwarded: Vec<String> = Vec::with_capacity(args.len() + 2);
@@ -396,6 +451,11 @@ pub fn run_exec_passthrough(
     program: &str,
     args: &[String],
 ) -> i32 {
+    if !is_console_tty() {
+        if let Some(rc) = broker_client::try_exec_passthrough(cfg, cwd, env_pairs, sudo, program, args) {
+            return rc;
+        }
+    }
     install_ctrl_handler();
     let mut cmd = Command::new(WSL_EXE);
     cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
@@ -619,6 +679,9 @@ fn run_captured_once(cfg: &Config, req: &CaptureRequest) -> Result<CaptureResult
 }
 
 pub fn run_captured(cfg: &Config, req: CaptureRequest) -> Result<CaptureResult, String> {
+    if let Some(res) = broker_client::try_exec_captured(cfg, &req) {
+        return res;
+    }
     let first = run_captured_once(cfg, &req)?;
     if !first.timed_out
         && !first.cancelled
@@ -643,6 +706,32 @@ pub fn run_bash_captured(
     max_output_bytes: usize,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<CaptureResult, String> {
+    if !broker_client::broker_disabled() && broker_client::broker_info_path().exists() {
+        let mut fast_args: Vec<String> = Vec::new();
+        if login {
+            fast_args.push("-l".to_string());
+        }
+        fast_args.push("-c".to_string());
+        fast_args.push(script.to_string());
+        if !args.is_empty() {
+            fast_args.push("bash".to_string());
+            fast_args.extend(args.clone());
+        }
+        let fast_req = CaptureRequest {
+            program: "/usr/bin/bash".to_string(),
+            args: fast_args,
+            cwd: cwd.clone(),
+            env: env.clone(),
+            stdin: stdin.clone(),
+            sudo,
+            timeout_sec,
+            max_output_bytes,
+            cancel: cancel.clone(),
+        };
+        if let Some(res) = broker_client::try_exec_captured(cfg, &fast_req) {
+            return res;
+        }
+    }
     let mut bash_args: Vec<String> = Vec::new();
     if login {
         bash_args.push("-l".to_string());
@@ -759,8 +848,16 @@ pub fn run_daemon(cfg: &Config) -> i32 {
         my_pid, high_ok, cfg.distro, cfg.user
     ));
 
+    let broker_py_win = dir.join("broker.py");
+    let _ = fs::write(&broker_py_win, EMBEDDED_BROKER_PY.as_bytes());
+    let broker_py_linux = win_to_linux(&broker_py_win.to_string_lossy());
+    let broker_info_win = broker_client::broker_info_path();
+    let broker_info_linux = win_to_linux(&broker_info_win.to_string_lossy());
+
     let mut backoff_sec: u64 = 2;
     while !ctrl_triggered() {
+        let token = random_token_hex();
+        let _ = fs::remove_file(&broker_info_win);
         let mut child = match Command::new(WSL_EXE)
             .args([
                 "-d",
@@ -768,9 +865,16 @@ pub fn run_daemon(cfg: &Config) -> i32 {
                 "-u",
                 &cfg.user,
                 "--exec",
-                "/bin/sleep",
-                "infinity",
+                "/usr/bin/python3",
+                "-u",
+                &broker_py_linux,
+                "--info-file",
+                &broker_info_linux,
+                "--distro",
+                &cfg.distro,
             ])
+            .env("WSL_BRIDGE_BROKER_TOKEN", &token)
+            .env("WSLENV", "WSL_BRIDGE_BROKER_TOKEN/u")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -834,6 +938,7 @@ pub fn run_daemon(cfg: &Config) -> i32 {
     }
 
     let _ = fs::remove_file(daemon_pid_path());
+    let _ = fs::remove_file(&broker_info_win);
     append_daemon_log("daemon stopped cleanly");
     0
 }
@@ -896,6 +1001,30 @@ done
 
     let (ka_running, ka_pid) = keepalive_status();
     let (dm_running, dm_pid, dm_prio) = daemon_status();
+    if let Some((bval, ms)) = broker_client::try_status(cfg) {
+        return Value::obj(vec![
+            ("ok", Value::Bool(bval.get("ok").and_then(|v| v.as_bool()).unwrap_or(true))),
+            ("version", Value::Str(env!("CARGO_PKG_VERSION").to_string())),
+            ("transport", Value::Str("broker".to_string())),
+            ("distro", Value::Str(cfg.distro.clone())),
+            ("configured_user", Value::Str(cfg.user.clone())),
+            ("effective_user", bval.get("effective_user").cloned().unwrap_or(Value::Str(String::new()))),
+            ("uid", bval.get("uid").cloned().unwrap_or(Value::Str(String::new()))),
+            ("home", bval.get("home").cloned().unwrap_or(Value::Str(String::new()))),
+            ("sudo_nopasswd", bval.get("sudo_nopasswd").cloned().unwrap_or(Value::Bool(false))),
+            ("os", bval.get("os").cloned().unwrap_or(Value::Str(String::new()))),
+            ("kernel", bval.get("kernel").cloned().unwrap_or(Value::Str(String::new()))),
+            ("mounts", bval.get("mounts").cloned().unwrap_or(Value::Array(vec![]))),
+            ("tools", bval.get("tools").cloned().unwrap_or(Value::obj(vec![]))),
+            ("broker_active", Value::Bool(true)),
+            ("daemon_running", Value::Bool(dm_running)),
+            ("daemon_pid", dm_pid.map(|p| Value::Int(p as i64)).unwrap_or(Value::Null)),
+            ("daemon_priority", dm_prio.map(|s| Value::Str(s.to_string())).unwrap_or(Value::Null)),
+            ("keepalive_running", Value::Bool(ka_running)),
+            ("keepalive_pid", ka_pid.map(|p| Value::Int(p as i64)).unwrap_or(Value::Null)),
+            ("probe_duration_ms", Value::Int(ms as i64)),
+        ]);
+    }
     match run_bash_captured(
         cfg,
         probe_script,
@@ -991,6 +1120,9 @@ pub fn bg_start(
     log_path: Option<&str>,
     sudo: bool,
 ) -> Result<Value, String> {
+    if let Some(res) = broker_client::try_bg_start(cfg, program, args, cwd, env, log_path, sudo) {
+        return res;
+    }
     let linux_log = match log_path {
         Some(p) if !p.is_empty() => {
             if is_windows_drive_path(p) {

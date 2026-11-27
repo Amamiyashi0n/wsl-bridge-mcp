@@ -300,3 +300,46 @@ pub fn local_data_dir() -> PathBuf {
     }
     env::temp_dir().join("wsl-bridge")
 }
+
+const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+    fn GetConsoleMode(h_console_handle: *mut c_void, lp_mode: *mut u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+}
+
+/// Returns true when either stdin or stdout is attached to an interactive Windows console TTY.
+pub fn is_console_tty() -> bool {
+    unsafe {
+        let mut mode: u32 = 0;
+        let hin = GetStdHandle(STD_INPUT_HANDLE);
+        if !hin.is_null() && GetConsoleMode(hin, &mut mode) != 0 {
+            return true;
+        }
+        let hout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !hout.is_null() && GetConsoleMode(hout, &mut mode) != 0 {
+            return true;
+        }
+        false
+    }
+}
+
+pub fn random_token_hex() -> String {
+    let mut bytes = [0u8; 32];
+    unsafe {
+        let _ = SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32);
+    }
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}

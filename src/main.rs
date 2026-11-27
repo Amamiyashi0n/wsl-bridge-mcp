@@ -1,3 +1,4 @@
+mod broker_client;
 mod json;
 mod mcp;
 mod mcp_proxy;
