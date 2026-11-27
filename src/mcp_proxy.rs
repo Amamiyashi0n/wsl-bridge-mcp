@@ -26,9 +26,7 @@ pub fn run_mcp_proxy(
     let mut cmd = Command::new(WSL_EXE);
     cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
     if let Some(c) = resolve_cwd_for_wsl(cwd) {
-        if c.is_ascii() {
-            cmd.args(["--cd", &c]);
-        }
+        cmd.args(["--cd", &c]);
     }
     let wrapper = r#"pf="$1"; shift; /usr/bin/setsid -w /bin/sh -c 'echo $$ > "$1"; shift; exec "$@"' _ "$pf" "$@"; rc=$?; rm -f "$pf"; exit $rc"#;
     cmd.args(["--exec", "/bin/sh", "-c", wrapper, "_", &pgid_file]);

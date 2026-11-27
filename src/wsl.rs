@@ -341,9 +341,7 @@ pub fn run_shell_passthrough(cfg: &Config, shell_path: &str, args: &[String]) ->
     let mut cmd = Command::new(WSL_EXE);
     cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
     if let Some(cwd) = resolve_cwd_for_wsl(None) {
-        if cwd.is_ascii() {
-            cmd.args(["--cd", &cwd]);
-        }
+        cmd.args(["--cd", &cwd]);
     }
     cmd.arg("--exec");
     push_utf8_safe_exec(&mut cmd, shell_path, &forwarded);
@@ -395,9 +393,7 @@ pub fn run_exec_passthrough(
     let mut cmd = Command::new(WSL_EXE);
     cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
     if let Some(c) = resolve_cwd_for_wsl(cwd) {
-        if c.is_ascii() {
-            cmd.args(["--cd", &c]);
-        }
+        cmd.args(["--cd", &c]);
     }
     cmd.arg("--exec");
 
@@ -515,9 +511,7 @@ fn run_captured_once(cfg: &Config, req: &CaptureRequest) -> Result<CaptureResult
     let mut cmd = Command::new(WSL_EXE);
     cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
     if let Some(c) = resolve_cwd_for_wsl(req.cwd.as_deref()) {
-        if c.is_ascii() {
-            cmd.args(["--cd", &c]);
-        }
+        cmd.args(["--cd", &c]);
     }
 
     let wrapper = r#"pf="$1"; shift; /usr/bin/setsid -w /bin/sh -c 'echo $$ > "$1"; shift; exec "$@"' _ "$pf" "$@"; rc=$?; rm -f "$pf"; exit $rc"#;
@@ -872,9 +866,7 @@ pub fn bg_start(
     let mut cmd = Command::new(WSL_EXE);
     cmd.args(["-d", &cfg.distro, "-u", &cfg.user]);
     if let Some(c) = resolve_cwd_for_wsl(cwd) {
-        if c.is_ascii() {
-            cmd.args(["--cd", &c]);
-        }
+        cmd.args(["--cd", &c]);
     }
     cmd.arg("--exec");
     push_utf8_safe_exec(&mut cmd, "/bin/sh", &full_args);
