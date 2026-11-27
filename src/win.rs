@@ -284,7 +284,16 @@ pub fn spawn_detached_no_inherit(exe: &str, args: &[&str], high_priority: bool) 
     }
 }
 
-pub fn local_data_dir() -> PathBuf {
+pub fn system_data_dir() -> PathBuf {
+    if let Ok(pd) = env::var("ProgramData") {
+        if !pd.is_empty() {
+            return PathBuf::from(pd).join("wsl-bridge");
+        }
+    }
+    PathBuf::from(r"C:\ProgramData\wsl-bridge")
+}
+
+pub fn user_data_dir() -> PathBuf {
     if let Ok(local) = env::var("LOCALAPPDATA") {
         if !local.is_empty() {
             return PathBuf::from(local).join("wsl-bridge");
@@ -299,6 +308,14 @@ pub fn local_data_dir() -> PathBuf {
         }
     }
     env::temp_dir().join("wsl-bridge")
+}
+
+pub fn local_data_dir() -> PathBuf {
+    let sys_dir = system_data_dir();
+    if sys_dir.is_dir() {
+        return sys_dir;
+    }
+    user_data_dir()
 }
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;

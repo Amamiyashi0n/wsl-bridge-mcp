@@ -1,6 +1,6 @@
 param(
     [string]$TaskName = "WslBridgeDaemon",
-    [string]$BridgeExe = "C:\Users\Amamiya\Tools\wsl-bridge\wsl-bridge.exe",
+    [string]$BridgeExe = "C:\Program Files\wsl-bridge\wsl-bridge.exe",
     [string]$UserAccount = "$env:COMPUTERNAME\Amamiya",
     [string]$Distro = "Debian",
     [string]$WslUser = "amamiya"
@@ -12,6 +12,12 @@ $ProgressPreference = "SilentlyContinue"
 if (-not (Test-Path -LiteralPath $BridgeExe)) {
     throw "Bridge binary not found: $BridgeExe"
 }
+
+# Create system-wide shared data directory C:\ProgramData\wsl-bridge with strict ACL (SYSTEM + Administrators + target user)
+$sharedDir = "C:\ProgramData\wsl-bridge"
+New-Item -ItemType Directory -Path $sharedDir -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $sharedDir "tmp") -Force | Out-Null
+& icacls.exe $sharedDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "${UserAccount}:(OI)(CI)F" | Out-Null
 
 # Ensure LxssManager starts automatically at boot (use sc.exe to avoid Set-Service description ACL error)
 try {

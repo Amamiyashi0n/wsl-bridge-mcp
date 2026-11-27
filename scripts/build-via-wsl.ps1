@@ -9,7 +9,7 @@ $ProgressPreference = "SilentlyContinue"
 
 $repoWin = Split-Path -Parent $PSScriptRoot
 $repoLinux = "/mnt/" + $repoWin.Substring(0,1).ToLower() + $repoWin.Substring(2).Replace('\', '/')
-$distDir = "C:\Users\Amamiya\Tools\wsl-bridge"
+$distDir = "C:\Program Files\wsl-bridge"
 
 # Cross-compile inside Debian WSL1
 $args = @("-d", $Distro, "-u", $WslUser, "--exec", "/usr/bin/bash", "$repoLinux/scripts/build-cross.sh")

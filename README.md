@@ -18,6 +18,13 @@ Native Windows x64 direct pass-through bridge, high-priority boot daemon/broker,
 - **High-Priority Boot Auto-Start (`WslBridgeDaemon`)**:
   - Starts automatically at Windows boot (`BootTrigger` + `LogonType=S4U` + `RunLevel=HighestAvailable` + `Priority=1`), **even when no user is logged on**, with `HIGH_PRIORITY_CLASS` on both supervisor and supervised WSL1 broker.
 
+## System-Wide Integration (Machine Layer)
+
+- **Binaries**: `C:\Program Files\wsl-bridge\` (`wsl-bridge.exe`, `bash.exe`, `sh.exe`)
+- **System `PATH` (`HKLM`)**: `C:\Program Files\wsl-bridge` placed ahead of `C:\Windows\System32` so both `NT AUTHORITY\SYSTEM` services (e.g., DropbearWin SSH) and all interactive users resolve `bash` / `sh` / `wsl-bridge` to Debian WSL1.
+- **System Env (`HKLM`)**: `CLAUDE_CODE_GIT_BASH_PATH=C:\Program Files\wsl-bridge\bash.exe`.
+- **Shared Broker Metadata**: `C:\ProgramData\wsl-bridge\broker.json` (strict NTFS ACL: `SYSTEM`, `Administrators`, and the target WSL user only), enabling instant ~1-2ms broker access from both `SYSTEM` and user sessions.
+
 ## Cross-Compilation in Debian WSL1 (Primary Build Flow)
 
 Install toolchain once inside Debian WSL1:
@@ -57,7 +64,7 @@ Or build + stop daemon + deploy + restart daemon from Windows PowerShell:
 {
   "mcpServers": {
     "wsl-bridge": {
-      "command": "C:\\Users\\Amamiya\\Tools\\wsl-bridge\\wsl-bridge.exe",
+      "command": "C:\\Program Files\\wsl-bridge\\wsl-bridge.exe",
       "args": ["mcp"]
     }
   }
@@ -70,7 +77,7 @@ Or build + stop daemon + deploy + restart daemon from Windows PowerShell:
 {
   "mcpServers": {
     "linux-mcp": {
-      "command": "C:\\Users\\Amamiya\\Tools\\wsl-bridge\\wsl-bridge.exe",
+      "command": "C:\\Program Files\\wsl-bridge\\wsl-bridge.exe",
       "args": ["mcp-proxy", "--cwd", "C:\\Users\\Amamiya\\Dev-ws", "--", "/usr/bin/python3", "/home/amamiya/server.py"]
     }
   }

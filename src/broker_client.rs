@@ -1,6 +1,6 @@
 use crate::json::{parse, Value};
 use crate::pathconv::{is_windows_drive_path, resolve_cwd_for_wsl, win_to_linux};
-use crate::win::{ctrl_triggered, install_ctrl_handler, local_data_dir};
+use crate::win::{ctrl_triggered, install_ctrl_handler, local_data_dir, system_data_dir, user_data_dir};
 use crate::wsl::{collect_passthrough_env, CaptureRequest, CaptureResult, Config};
 use std::env;
 use std::fs;
@@ -50,7 +50,9 @@ pub fn broker_disabled() -> bool {
 }
 
 fn load_info_from_disk() -> Option<BrokerInfo> {
-    let text = fs::read_to_string(broker_info_path()).ok()?;
+    let text = fs::read_to_string(system_data_dir().join("broker.json"))
+        .or_else(|_| fs::read_to_string(user_data_dir().join("broker.json")))
+        .ok()?;
     let v = parse(&text).ok()?;
     let port = v.get("port")?.as_u64()? as u16;
     let token = v.get("token")?.as_str()?.to_string();
